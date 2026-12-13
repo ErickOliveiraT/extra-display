@@ -21,12 +21,39 @@ async fn read_msg(r: &mut (impl AsyncReadExt + Unpin)) -> Result<Msg> {
     Msg::decode(&buf).map_err(|e| anyhow::anyhow!("{e:?}"))
 }
 
-fn adb_reverse() {
+/// Mantém `adb reverse` ativo: refaz a cada poucos segundos e só imprime quando o estado muda,
+/// assim o tablet pode ser plugado depois que o servidor iniciou.
+async fn adb_watch() {
     let port = format!("tcp:{PORT}");
-    match std::process::Command::new("adb").args(["reverse", &port, &port]).output() {
-        Ok(o) if o.status.success() => println!("adb reverse {port} ok (conexão USB)"),
-        Ok(o) => eprintln!("adb reverse falhou: {}", String::from_utf8_lossy(&o.stderr).trim()),
-        Err(e) => eprintln!("adb indisponível ({e}); use Wi-Fi/--bind 0.0.0.0"),
+    let mut last: Option<bool> = None;
+    loop {
+        let p = port.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("adb").args(["reverse", &p, &p]).output()
+                .map(|o| o.status.success()).unwrap_or(false)
+        }).await.unwrap_or(false);
+        if last != Some(ok) {
+            if ok { println!("usb: tablet conectado (adb reverse {port} ok)"); }
+            else { println!("usb: nenhum tablet detectado (adb indisponível ou sem aparelho)"); }
+            last = Some(ok);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+/// Erro especial: o usuário pediu para encerrar o servidor (SIGINT/SIGTERM).
+#[derive(Debug)]
+struct Shutdown;
+impl std::fmt::Display for Shutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "encerrando") }
+}
+impl std::error::Error for Shutdown {}
+
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
     }
 }
 
@@ -168,7 +195,7 @@ async fn run(
                     old.stop().await;
                 } else if restarts > 0 && last_restart.elapsed().as_secs() >= 30 { restarts = 0; }
             }
-            _ = tokio::signal::ctrl_c() => break Ok(()),
+            _ = shutdown_signal() => break Err(Shutdown.into()),
             else => break Ok(()),
         }
     };
@@ -181,19 +208,28 @@ async fn run(
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let bind = args.iter().position(|a| a == "--bind").and_then(|i| args.get(i + 1)).map(String::as_str).unwrap_or("127.0.0.1");
-    if !args.iter().any(|a| a == "--no-adb") { adb_reverse(); }
     let listener = TcpListener::bind((bind, PORT)).await.with_context(|| format!("bind {bind}:{PORT}"))?;
+    if !args.iter().any(|a| a == "--no-adb") { tokio::spawn(adb_watch()); }
     println!("aguardando cliente em {bind}:{PORT}");
     loop {
-        let (sock, addr) = listener.accept().await?;
+        let (sock, addr) = tokio::select! {
+            r = listener.accept() => r?,
+            _ = shutdown_signal() => { println!("servidor encerrado"); return Ok(()); }
+        };
         println!("conexão de {addr}");
         // limita a recriação do monitor virtual: o Mutter/gnome-shell não aguenta add/remove em laço
         let started = Instant::now();
-        if let Err(e) = session(sock).await { eprintln!("sessão encerrada: {e:#}"); }
+        if let Err(e) = session(sock).await {
+            if e.downcast_ref::<Shutdown>().is_some() { println!("servidor encerrado"); return Ok(()); }
+            eprintln!("sessão encerrada: {e:#}");
+        }
         let min = std::time::Duration::from_secs(5);
         if started.elapsed() < min {
             eprintln!("sessão durou {:?}; aguardando antes de aceitar nova conexão", started.elapsed());
-            tokio::time::sleep(min - started.elapsed()).await;
+            tokio::select! {
+                _ = tokio::time::sleep(min - started.elapsed()) => {}
+                _ = shutdown_signal() => { println!("servidor encerrado"); return Ok(()); }
+            }
         }
     }
 }

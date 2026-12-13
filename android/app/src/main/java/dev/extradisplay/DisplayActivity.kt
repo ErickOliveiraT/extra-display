@@ -7,11 +7,15 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.MotionEvent
+import android.graphics.Color
+import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.TextView
 import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -23,6 +27,7 @@ import java.net.Socket
  */
 class DisplayActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var view: SurfaceView
+    private lateinit var status: TextView
     @Volatile private var out: OutputStream? = null
     @Volatile private var surface: Surface? = null
     @Volatile private var worker: Thread? = null
@@ -35,8 +40,22 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         intent.getStringExtra("host")?.let { host = it }
         view = SurfaceView(this)
         view.holder.addCallback(this)
-        setContentView(view)
+        status = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK); setPadding(64, 64, 64, 64)
+        }
+        setContentView(FrameLayout(this).apply {
+            addView(view, FrameLayout.LayoutParams(-1, -1))
+            addView(status, FrameLayout.LayoutParams(-1, -1))
+        })
+        showStatus("Extra Display\n\nConectando ao computador…")
         hideSystemUi()
+    }
+
+    /** Mensagem sobre a tela até o primeiro quadro chegar; `null` esconde. */
+    private fun showStatus(msg: String?) = runOnUiThread {
+        if (msg == null) status.visibility = View.GONE
+        else { status.text = msg; status.visibility = View.VISIBLE }
     }
 
     private fun hideSystemUi() {
@@ -92,7 +111,10 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
                     stream(DataInputStream(s.getInputStream().buffered(1 shl 16)))
                 }
             } catch (e: InterruptedException) { return
-            } catch (e: Exception) { Log.w(TAG, "conexão: $e") }
+            } catch (e: Exception) {
+                Log.w(TAG, "conexão: $e")
+                showStatus("Extra Display\n\nAguardando o computador…\n\nConecte o cabo USB e abra o\napp Extra Display no computador.")
+            }
             out = null
             try { Thread.sleep(1000) } catch (e: InterruptedException) { return }
         }
@@ -101,6 +123,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
     private fun stream(inp: DataInputStream) {
         var codec: MediaCodec? = null
         var drain: Thread? = null
+        var shown = false
         try {
             while (!Thread.currentThread().isInterrupted) {
                 when (val m = inp.readMsg()) {
@@ -126,6 +149,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
                     }
                     is Msg.Video -> {
                         val c = codec ?: continue
+                        if (!shown) { shown = true; showStatus(null) }
                         val i = c.dequeueInputBuffer(20_000)
                         if (i >= 0) {
                             val buf = c.getInputBuffer(i)!!
@@ -137,6 +161,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
         } finally {
+            showStatus("Extra Display\n\nConexão perdida. Reconectando…")
             drain?.interrupt(); try { drain?.join(500) } catch (_: Exception) {}
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}

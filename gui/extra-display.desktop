@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Extra Display
+Comment=Use o tablet como monitor extra
+Exec=@BIN@/extra-display-gui
+Icon=video-display
+Terminal=false
+Categories=Utility;
+StartupNotify=true
